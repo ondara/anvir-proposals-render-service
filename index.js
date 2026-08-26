@@ -234,36 +234,67 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
     ];
     const DEFAULT_PHOTO_WIDTH = 1050;
 
+    // Free-tier hosts like Render's have limited RAM (512MB on the free
+    // plan), and Chromium fires off requests for every image on a page
+    // nearly all at once — each one held in memory here (the original
+    // fetched bytes, a decoded raster, and a re-encoded buffer, all at the
+    // same time) adds up fast on a page with dozens of photos, which a
+    // real 30+ page proposal has. Capping how many of these run
+    // concurrently keeps peak memory bounded no matter how many images a
+    // page requests at once — a little slower per proposal in exchange for
+    // not getting OOM-killed mid-render on a big one, which looks to the
+    // browser like render-service just vanishing mid-poll (a truncated
+    // response causing "Unexpected end of JSON input" — see the retry/
+    // validation added around this in proposal-pdf-status.php and
+    // proposal-view.js for the other half of hardening against this).
+    const MAX_CONCURRENT_IMAGE_JOBS = 4;
+    let activeImageJobs = 0;
+    const imageJobQueue = [];
+    function runImageJob(fn) {
+      const run = () => {
+        activeImageJobs++;
+        fn().finally(() => {
+          activeImageJobs--;
+          const next = imageJobQueue.shift();
+          if (next) next();
+        });
+      };
+      if (activeImageJobs < MAX_CONCURRENT_IMAGE_JOBS) run();
+      else imageJobQueue.push(run);
+    }
+
     await page.setRequestInterception(true);
-    page.on('request', async (request) => {
+    page.on('request', (request) => {
       if (request.resourceType() !== 'image') { request.continue(); return; }
-      try {
-        const res = await fetch(request.url());
-        if (!res.ok) { request.continue(); return; }
-        const original = Buffer.from(await res.arrayBuffer());
-        const meta = await sharp(original).metadata();
-        let body, contentType;
-        if (meta.hasAlpha) {
-          body = await sharp(original)
-            .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
-            .png({ compressionLevel: 9 })
-            .toBuffer();
-          contentType = 'image/png';
-        } else {
-          const tier = PHOTO_SIZE_BY_PATH.find((t) => request.url().includes(t.match));
-          const baseWidth = tier ? tier.width : DEFAULT_PHOTO_WIDTH;
-          const targetWidth = Math.round(baseWidth * resolutionScale);
-          body = await sharp(original)
-            .resize({ width: targetWidth, height: targetWidth, fit: 'inside', withoutEnlargement: true })
-            .jpeg({ quality: jpegQuality, mozjpeg: true })
-            .toBuffer();
-          contentType = 'image/jpeg';
+      runImageJob(async () => {
+        try {
+          const res = await fetch(request.url());
+          if (!res.ok) { request.continue(); return; }
+          const original = Buffer.from(await res.arrayBuffer());
+          const meta = await sharp(original).metadata();
+          let body, contentType;
+          if (meta.hasAlpha) {
+            body = await sharp(original)
+              .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+              .png({ compressionLevel: 9 })
+              .toBuffer();
+            contentType = 'image/png';
+          } else {
+            const tier = PHOTO_SIZE_BY_PATH.find((t) => request.url().includes(t.match));
+            const baseWidth = tier ? tier.width : DEFAULT_PHOTO_WIDTH;
+            const targetWidth = Math.round(baseWidth * resolutionScale);
+            body = await sharp(original)
+              .resize({ width: targetWidth, height: targetWidth, fit: 'inside', withoutEnlargement: true })
+              .jpeg({ quality: jpegQuality, mozjpeg: true })
+              .toBuffer();
+            contentType = 'image/jpeg';
+          }
+          request.respond({ status: 200, contentType, body });
+        } catch (err) {
+          console.warn(`Image pre-compression failed for ${request.url()}, using original: ${err.message}`);
+          request.continue();
         }
-        request.respond({ status: 200, contentType, body });
-      } catch (err) {
-        console.warn(`Image pre-compression failed for ${request.url()}, using original: ${err.message}`);
-        request.continue();
-      }
+      });
     });
 
     onProgress({ status: 'loading' });
