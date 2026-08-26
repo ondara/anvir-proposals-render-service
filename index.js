@@ -326,6 +326,21 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
         // afterwards with pdf-lib instead of Puppeteer's own header/footer
         // template, so no margin needs to be reserved for it here.
         margin: { top: '0mm', bottom: '0mm', left: '0mm', right: '0mm' },
+        // page.pdf() defaults to a 30-second internal timeout on the print
+        // itself (separate from, and in addition to, everything else in
+        // this function) — fine for the cover/closing passes, but the
+        // "middle" bucket has to lay out and paginate every content page
+        // in one Chromium print call, and on a free-tier host's shared,
+        // often-throttled CPU that can genuinely take longer than 30s once
+        // a proposal runs into double-digit pages with real photos. This
+        // was hit in practice: a 4-page proposal rendered fine, a 17-page
+        // one failed with "Timed out after waiting 30000ms" — this is
+        // exactly that default firing. The overall job is already async
+        // and polled for completion (see /render/start below), so there's
+        // no reason for this specific internal step to enforce its own
+        // separate cap — disabled entirely rather than just raised, so a
+        // future, even larger proposal doesn't hit the same wall again.
+        timeout: 0,
       });
     }
 
