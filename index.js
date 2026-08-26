@@ -65,6 +65,17 @@ function getBrowser() {
     browserPromise = puppeteer.launch({
       headless: 'new',
       args: ['--no-sandbox', '--disable-setuid-sandbox'],
+      // Puppeteer's own safety-net timeout for every individual command it
+      // sends to Chrome, independent of (and in addition to) the timeout
+      // options on specific calls like page.pdf()/page.setContent() below
+      // — defaults to 3 minutes. Disabled for the same reason as those:
+      // a large, photo-heavy proposal on a free-tier host's shared CPU can
+      // legitimately take a while, this service's job is already
+      // async/polled so nothing needs an internal hard cap, and the
+      // three timeouts in this file are exactly the progression a bigger
+      // proposal would trip one at a time otherwise (already hit at 30s
+      // and 60s on a 17-page proposal before either was raised).
+      protocolTimeout: 0,
     });
     browserPromise.then((browser) => {
       browser.once('disconnected', () => {
@@ -269,7 +280,22 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
     // when $forPdf is true, so relative asset paths (../assets/...,
     // ../uploads/...) resolve against the real site over HTTP exactly like
     // a normal browser navigation would.
-    await page.setContent(html, { waitUntil: 'networkidle0', timeout: 60000 });
+    //
+    // waitUntil: 'networkidle0' means this doesn't resolve until every
+    // image request has actually finished — including the fetch+sharp
+    // round-trip each one goes through above, not just the original
+    // request. That's deliberately slower than a plain page load in
+    // exchange for correctness (printing before an image is ready would
+    // mean a blank/broken photo in the PDF), and on a free-tier host's
+    // shared CPU plus normal internet latency to fetch each original
+    // photo, a proposal with dozens of real photos can take a while to
+    // fully settle. Hit in practice: this timeout (previously 60000ms)
+    // fired as "Navigation timeout of 60000 ms exceeded" on a 17-page,
+    // photo-heavy proposal right after fixing the same category of issue
+    // on page.pdf() below — same root cause, different default. Disabled
+    // here too, for the same reason: the job is already async/polled from
+    // the PHP side, so no internal step needs its own hard cap.
+    await page.setContent(html, { waitUntil: 'networkidle0', timeout: 0 });
 
     // Switch to 'print' (not 'screen') so assets/css/proposal.css's
     // @media print block actually applies — that's where real A4-landscape
