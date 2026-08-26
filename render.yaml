@@ -1,0 +1,32 @@
+# Render.com Blueprint for render-service/ — the standalone Node + Puppeteer
+# PDF renderer, deployed separately from the PHP app on Hostinger.
+#
+# Deploy steps (Render's free web service tier — $0/month):
+#   1. Push this project to a Git repo Render can access (GitHub/GitLab).
+#      render-service/ can live inside the same repo as the PHP app; just
+#      point Render's "Root Directory" at render-service/ when creating the
+#      service (or use this blueprint via "New > Blueprint" pointed at the
+#      repo, which does that automatically).
+#   2. Render builds the Dockerfile in this folder and deploys it.
+#   3. Copy the resulting *.onrender.com URL into config/config.php's
+#      RENDER_SERVICE_URL (as https://your-service.onrender.com/render) on
+#      the live Hostinger site.
+#
+# Free-tier trade-offs worth knowing about (see render-service/README.md):
+#   - Spins down after 15 minutes idle, ~1 minute to wake back up on the
+#     next PDF request — fine for occasional internal use, noticeable if a
+#     client clicks "Download PDF" on a cold service.
+#   - 750 free instance-hours/month, shared across everything in the
+#     workspace — comfortably enough for a low-volume internal tool.
+#   - Render can flag a free service for unusually heavy sustained traffic;
+#     occasional proposal PDF generation is well under that bar.
+services:
+  - type: web
+    name: anvir-proposals-render-service
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    envVars:
+      - key: USE_GHOSTSCRIPT_COMPRESSION
+        value: "false"
+    healthCheckPath: /health

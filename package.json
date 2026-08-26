@@ -1,0 +1,16 @@
+{
+  "name": "anvir-proposals-render-service",
+  "version": "1.0.0",
+  "description": "Headless-Chromium PDF renderer for Anvir Safaris proposals — replaces the Dompdf pipeline. Renders each .slide as its own PDF page sized to its actual content height, then merges them.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "puppeteer": "^24.15.0",
+    "pdf-lib": "^1.17.1",
+    "sharp": "^0.33.5"
+  }
+}
