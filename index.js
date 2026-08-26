@@ -39,11 +39,10 @@ const app = express();
 app.use(express.json({ limit: '25mb' }));
 
 const PORT = process.env.PORT || 3000;
-// The viewport only matters for the brief moment setContent() first lays the
-// page out under normal screen CSS (1000px-wide on-screen slide design,
-// before print pagination below takes over) — wide enough that nothing wraps
-// differently than the on-screen view. It has no bearing on the actual PDF
-// page size any more (see PAGE FORMAT below).
+// Every .slide is a fixed 1000px-wide design (see assets/css/proposal.css).
+// The viewport just needs to be at least that wide so nothing wraps or
+// reflows differently than intended; height is irrelevant since we measure
+// and print each .slide individually below.
 const VIEWPORT = { width: 1200, height: 900 };
 
 let browserPromise = null;
@@ -169,49 +168,41 @@ const PAGE_NUMBER_SIZE = 9;
 const PAGE_NUMBER_COLOR = rgb(0.541, 0.522, 0.467); // approximates proposal.css's --muted
 
 /**
- * Does the actual work: renders the proposal to a real, uniformly-sized
- * multi-page PDF and compresses it. Shared by both the legacy synchronous
- * POST /render endpoint and the job-based flow below — the only difference
- * is that this reports progress via the callback as it goes, which the
- * job-based flow uses to update a pollable job record and the legacy
- * endpoint simply ignores.
+ * Does the actual work: prints every .slide as its own separate PDF page —
+ * sized to that slide's OWN measured content height, not a fixed page size
+ * — then merges them with pdf-lib and compresses the result. Shared by both
+ * the legacy synchronous POST /render endpoint and the job-based flow
+ * below — the only difference is that this reports progress via the
+ * callback as it goes, which the job-based flow uses to update a pollable
+ * job record and the legacy endpoint simply ignores.
  *
- * PAGE FORMAT
- * -----------
- * This used to print every .slide as its own single PDF page sized to that
- * slide's own measured content height — meaning "pages" were really just
- * the on-screen slide deck cut into chunks, each a different height. That's
- * gone: every page here is real A4 landscape (297mm x 210mm), the same size
- * as every other page, and content flows across as many of them as it
- * needs via Chromium's own print pagination — the same mechanism a browser
- * uses for "File > Print" on a long web page. A section too tall for one
- * page now splits cleanly onto the next instead of becoming one oversized
- * custom page; a short section still just takes one page. See
- * assets/css/proposal.css's @media print block for the actual page-break
- * rules (which components must never split mid-way, and where a section
- * always starts a fresh page).
+ * PAGE FORMAT — back to variable-height-per-slide, on purpose
+ * -------------------------------------------------------------
+ * A uniform-A4-landscape version of this (real Chromium print pagination,
+ * content flowing across as many same-size pages as needed) was tried
+ * instead of this per-slide approach. It looked right on short test
+ * proposals, but on real, longer ones it sliced chapter-hero sections
+ * (photo + title block, ~480px tall) straight across a page boundary
+ * whenever one happened to land near the bottom of a page — CSS's
+ * `page-break-inside: avoid` is only ever a best-effort hint, and every
+ * "keep this together" rule added to chase it down just moved the problem
+ * elsewhere. Reverted back to this: every .slide is measured and printed
+ * as its own single PDF page at its own real height, so there is no page
+ * boundary for anything to land on top of in the first place — nothing to
+ * split, ever, by construction. The tradeoff (pages differ in physical
+ * size depending on how much content is on each) is exactly what this app
+ * looked like before the A4-landscape experiment, and is the same
+ * tradeoff Print-to-PDF-from-browser always had — accepted as the price of
+ * every page always looking clean. Hosting this on Render.com's free tier
+ * instead of a paid VPS (the actual original goal) has nothing to do with
+ * page sizing — that's all in Dockerfile/render.yaml below and is
+ * unaffected by this.
  *
- * THREE-PART RENDER
- * ------------------
- * Rendered as three separate page.pdf() calls — cover alone, then every
- * non-cover/non-closing .slide together, then closing alone — merged with
- * pdf-lib, rather than one single call over the whole document. Two things
- * need this split:
- *   1. The anti-plagiarism watermark (.pdf-watermark, position:fixed) is
- *      meant to repeat on every page EXCEPT the cover and closing pages
- *      (which already show the logo directly). Chromium has no CSS way to
- *      say "hide this fixed element on page 1 and the last page only" —
- *      isolating cover/closing into their own print calls lets us just
- *      toggle the watermark's visibility per call instead.
- *   2. The cover is a deliberately full-bleed design (no page margin, photo
- *      to the edge) while the middle content needs no such treatment —
- *      keeping them as separate calls means each can use the page.pdf()
- *      options that actually suit it.
- * Confirmed via a standalone test (multi-page content, position:fixed
- * elements) that Chromium's print pagination genuinely repeats
- * position:fixed elements on every physical page of a single print call —
- * this is what makes the watermark work correctly across however many
- * pages the (variable-length) middle section ends up needing.
+ * The watermark (.pdf-watermark, position:fixed) doesn't need any special
+ * multi-pass handling here the way real print pagination did — each slide
+ * is printed in total isolation as a lone page, so its visibility is just
+ * toggled per slide in the same evaluate() call that measures it (shown on
+ * every slide except cover/closing, which already show the logo directly).
  */
 async function renderProposalPdf(html, onProgress = () => {}, job = null, compressionLevel = 10) {
   const { quality: jpegQuality, resolutionScale } = getCompressionSettings(compressionLevel);
@@ -297,110 +288,116 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
     // the PHP side, so no internal step needs its own hard cap.
     await page.setContent(html, { waitUntil: 'networkidle0', timeout: 0 });
 
-    // Switch to 'print' (not 'screen') so assets/css/proposal.css's
-    // @media print block actually applies — that's where real A4-landscape
-    // sizing and the page-break rules live. The old per-slide approach
-    // deliberately forced 'screen' here to avoid that stylesheet; this is
-    // the one line that most fundamentally changes what this service does.
-    await page.emulateMediaType('print');
+    // page.pdf() switches Chromium to "print" media type by default before
+    // rendering — and assets/css/proposal.css still has an @media print
+    // block (left over from an old browser "File > Print to PDF" fallback,
+    // predating this render service, plus a short-lived A4-landscape
+    // experiment — see the PAGE FORMAT note above) that redefines .slide's
+    // width/padding/min-height for print. Without this line, every slide
+    // gets *measured* under normal screen CSS (1000px wide) but then
+    // *rendered* under that print CSS instead — a mismatch that would throw
+    // off both the page width and the per-slide height this function
+    // measures below. Forcing 'screen' means Chromium never touches that
+    // stylesheet at all — what gets measured is exactly what gets printed.
+    await page.emulateMediaType('screen');
 
     // Guards against printing before self-hosted @font-face files have
     // actually finished loading.
     await page.evaluate(() => document.fonts.ready);
 
-    const totalSlides = await page.$$eval('.slide', (els) => els.length);
-    if (totalSlides === 0) {
+    const slideHandles = await page.$$('.slide');
+    if (slideHandles.length === 0) {
       const err = new Error('No .slide elements found in the supplied HTML.');
       err.statusCode = 422;
       throw err;
     }
 
-    // Isolates one bucket of .slide elements (by toggling display: none on
-    // the rest) and prints it as its own PDF — see the THREE-PART RENDER
-    // note above for why. Returns null (nothing to print) if the bucket
-    // turns out to be empty, e.g. a proposal with no non-cover/closing
-    // content at all.
-    async function printBucket(bucket, hideWatermark) {
-      await page.evaluate((bucket, hideWm) => {
-        document.querySelectorAll('.slide').forEach((el) => {
-          const isCover = el.classList.contains('cover-slide');
-          const isClosing = el.classList.contains('closing-slide');
-          const visible = bucket === 'cover' ? isCover
-            : bucket === 'closing' ? isClosing
-            : !isCover && !isClosing;
-          el.style.display = visible ? '' : 'none';
-        });
-        const watermark = document.querySelector('.pdf-watermark');
-        if (watermark) watermark.style.display = hideWm ? 'none' : '';
-        void document.body.offsetHeight; // force layout to settle before measuring/printing
-      }, bucket, hideWatermark);
+    const merged = await PDFDocument.create();
+    const numberFont = await merged.embedFont(StandardFonts.HelveticaOblique);
 
-      const visibleCount = await page.$$eval('.slide', (els) => els.filter((el) => el.style.display !== 'none').length);
-      if (visibleCount === 0) return null;
+    // .slide is a fixed width: 1000px in assets/css/proposal.css by design
+    // — it should never actually vary, so there's no need to (and, as it
+    // turns out, real risk in trying to) re-measure it per slide. Only
+    // height is genuinely dynamic per page.
+    const SLIDE_WIDTH_PX = 1000;
+    const total = slideHandles.length;
+    onProgress({ status: 'rendering', current: 0, total });
 
+    let i = 0;
+    for (const slide of slideHandles) {
       if (job && job.cancelled) {
         const err = new Error('Cancelled by user.');
         err.cancelled = true;
         throw err;
       }
 
-      return page.pdf({
-        format: 'A4',
-        landscape: true,
+      // Isolate (hide every other .slide, show this one), toggle the
+      // watermark for this slide, AND measure its height — all in one
+      // evaluate call. Doing this as separate round-trips (evaluate() to
+      // toggle display, then a separate boundingBox() call) was the actual
+      // bug behind pages going missing in the original version of this
+      // approach: if Chrome's layout hadn't fully settled between the two
+      // calls, the measurement could come back empty for the just-shown
+      // slide, and an empty box silently skipped it. One evaluate call,
+      // with an explicit forced-reflow read (`offsetHeight`) before
+      // measuring, removes that race entirely.
+      const height = await page.evaluate((target) => {
+        const isCover = target.classList.contains('cover-slide');
+        const isClosing = target.classList.contains('closing-slide');
+        document.querySelectorAll('.slide').forEach((el) => {
+          el.style.display = (el === target) ? '' : 'none';
+        });
+        // Cover and closing already show the Anvir logo directly, so the
+        // repeating anti-plagiarism watermark stays hidden on just those
+        // two; every other slide shows it.
+        const watermark = document.querySelector('.pdf-watermark');
+        if (watermark) watermark.style.display = (isCover || isClosing) ? 'none' : '';
+        // .slide has `margin: 26px auto` in the base stylesheet — meant for
+        // on-screen display. Actively wrong once this slide is the only
+        // visible content and we're printing a page sized to its own box:
+        // page.pdf() renders from the viewport's top-left origin (0,0),
+        // not cropped to the element's actual position, so with the
+        // centering margin still in place the printed page and the
+        // slide's real box don't line up.
+        target.style.margin = '0';
+        void document.body.offsetHeight; // force layout to settle
+        return target.getBoundingClientRect().height;
+      }, slide);
+
+      i++;
+      if (!height) { onProgress({ status: 'rendering', current: i, total }); continue; } // genuinely display:none by design
+
+      const pdfBytes = await page.pdf({
+        width: `${SLIDE_WIDTH_PX}px`,
+        height: `${Math.ceil(height)}px`,
         printBackground: true,
-        // Full bleed on every part — the page-number caption is stamped
-        // afterwards with pdf-lib instead of Puppeteer's own header/footer
-        // template, so no margin needs to be reserved for it here.
-        margin: { top: '0mm', bottom: '0mm', left: '0mm', right: '0mm' },
-        // page.pdf() defaults to a 30-second internal timeout on the print
-        // itself (separate from, and in addition to, everything else in
-        // this function) — fine for the cover/closing passes, but the
-        // "middle" bucket has to lay out and paginate every content page
-        // in one Chromium print call, and on a free-tier host's shared,
-        // often-throttled CPU that can genuinely take longer than 30s once
-        // a proposal runs into double-digit pages with real photos. This
-        // was hit in practice: a 4-page proposal rendered fine, a 17-page
-        // one failed with "Timed out after waiting 30000ms" — this is
-        // exactly that default firing. The overall job is already async
-        // and polled for completion (see /render/start below), so there's
-        // no reason for this specific internal step to enforce its own
-        // separate cap — disabled entirely rather than just raised, so a
-        // future, even larger proposal doesn't hit the same wall again.
+        margin: { top: 0, right: 0, bottom: 0, left: 0 },
+        pageRanges: '1',
+        // page.pdf() defaults to a 30-second internal timeout — plenty for
+        // one slide normally, but disabled anyway (same reasoning as
+        // page.setContent() and puppeteer.launch() above: the overall job
+        // is already async/polled, so no internal step needs its own hard
+        // cap on a free-tier host's slower, shared CPU).
         timeout: 0,
       });
+
+      const singlePagePdf = await PDFDocument.load(pdfBytes);
+      const [copiedPage] = await merged.copyPages(singlePagePdf, [0]);
+      merged.addPage(copiedPage);
+      onProgress({ status: 'rendering', current: i, total });
     }
-
-    onProgress({ status: 'rendering', current: 0, total: 3 });
-    const coverBytes = await printBucket('cover', true);
-    onProgress({ status: 'rendering', current: 1, total: 3 });
-    const middleBytes = await printBucket('middle', false);
-    onProgress({ status: 'rendering', current: 2, total: 3 });
-    const closingBytes = await printBucket('closing', true);
-    onProgress({ status: 'rendering', current: 3, total: 3 });
-
-    const merged = await PDFDocument.create();
-    const numberFont = await merged.embedFont(StandardFonts.HelveticaOblique);
-
-    async function appendAll(bytes) {
-      if (!bytes) return 0;
-      const src = await PDFDocument.load(bytes);
-      const copied = await merged.copyPages(src, src.getPageIndices());
-      copied.forEach((p) => merged.addPage(p));
-      return copied.length;
-    }
-
-    await appendAll(coverBytes);
-    await appendAll(middleBytes);
-    await appendAll(closingBytes);
 
     // Page numbers, centered near the bottom — every page except the first
-    // (cover) and last (closing), matching this app's numbering convention
-    // from before (see the removed DOM-based script this replaces, in
-    // includes/proposal_template.php).
+    // (cover) and last (closing). Still stamped post-merge with pdf-lib
+    // (Helvetica Oblique) rather than reviving the old DOM-based
+    // page-number script in proposal_template.php — that script is still
+    // screen-only there (see the `!$forPdf` guard), and there's no reason
+    // to bring it back now that this works and doesn't depend on the page
+    // format above at all.
     const totalPages = merged.getPageCount();
-    merged.getPages().forEach((p, i) => {
-      if (i === 0 || i === totalPages - 1) return;
-      const label = `— ${i + 1} —`;
+    merged.getPages().forEach((p, idx) => {
+      if (idx === 0 || idx === totalPages - 1) return;
+      const label = `— ${idx + 1} —`;
       const { width } = p.getSize();
       const textWidth = numberFont.widthOfTextAtSize(label, PAGE_NUMBER_SIZE);
       p.drawText(label, {
@@ -412,7 +409,7 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
       });
     });
 
-    onProgress({ status: 'compressing', current: 3, total: 3 });
+    onProgress({ status: 'compressing', current: total, total });
     if (job && job.cancelled) {
       const err = new Error('Cancelled by user.');
       err.cancelled = true;
@@ -422,7 +419,7 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
     const finalBytes = process.env.USE_GHOSTSCRIPT_COMPRESSION === 'true'
       ? await compressPdf(Buffer.from(mergedBytes))
       : Buffer.from(mergedBytes);
-    onProgress({ status: 'done', current: 3, total: 3 });
+    onProgress({ status: 'done', current: total, total });
     return finalBytes;
   } finally {
     if (page) await page.close();
@@ -498,4 +495,4 @@ app.get('/render/:jobId/result', (req, res) => {
 
 app.get('/health', (req, res) => res.json({ ok: true }));
 
-app.listen(PORT, () => console.log(`render-service listening on :${PORT} — build marker: 2026-08-25-a4-landscape-pagination. USE_GHOSTSCRIPT_COMPRESSION=${process.env.USE_GHOSTSCRIPT_COMPRESSION || '(not set — Ghostscript disabled by default)'}`));
+app.listen(PORT, () => console.log(`render-service listening on :${PORT} — build marker: 2026-08-26-per-slide-pagination. USE_GHOSTSCRIPT_COMPRESSION=${process.env.USE_GHOSTSCRIPT_COMPRESSION || '(not set — Ghostscript disabled by default)'}`));
