@@ -288,9 +288,39 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
       // 5-page proposal taking 25+ minutes to export. Map tiles don't need
       // this app's photo-compression pipeline at all (the tile provider
       // already serves appropriately-sized, already-compressed images), so
-      // skip straight to request.continue() for anything not under
-      // /uploads/.
-      if (!request.url().includes('/uploads/')) { request.continue(); return; }
+      // skip straight past the recompress pipeline for anything not under
+      // /uploads/ — BUT still route it through the same runImageJob queue
+      // below rather than calling request.continue() immediately. Doing
+      // that unthrottled (as a first pass at this fix did) let Chromium
+      // fire off every map tile request the instant the page asked for
+      // them, fully in parallel with whatever uploaded photos were already
+      // mid fetch+sharp processing — on a proposal with both a busy route
+      // map (dozens of tiles) and several photos, that's enough simultaneous
+      // in-flight image data to spike past Render's free-tier 512MB RAM cap.
+      // The OS then SIGKILLs the process outright, which is exactly why
+      // Render's logs showed clean, back-to-back "listening on" restart
+      // lines with no error or stack trace logged in between — a crash that
+      // never got a chance to log anything, not a caught exception. Waiting
+      // on this request's own 'requestfinished'/'requestfailed' event (not
+      // just on request.continue() resolving, which happens instantly and
+      // wouldn't actually throttle anything) keeps total concurrent
+      // in-flight image traffic — tiles and photos combined — capped at
+      // MAX_CONCURRENT_IMAGE_JOBS, trading a little latency for not
+      // crashing outright.
+      if (!request.url().includes('/uploads/')) {
+        runImageJob(() => new Promise((resolve) => {
+          const onSettled = (settledRequest) => {
+            if (settledRequest !== request) return;
+            page.off('requestfinished', onSettled);
+            page.off('requestfailed', onSettled);
+            resolve();
+          };
+          page.on('requestfinished', onSettled);
+          page.on('requestfailed', onSettled);
+          request.continue();
+        }));
+        return;
+      }
       runImageJob(async () => {
         try {
           // A hard cap on the internal fetch so one slow or unreachable
@@ -564,4 +594,4 @@ app.get('/render/:jobId/result', (req, res) => {
 
 app.get('/health', (req, res) => res.json({ ok: true }));
 
-app.listen(PORT, () => console.log(`render-service listening on :${PORT} — build marker: 2026-09-01-skip-tile-recompression. USE_GHOSTSCRIPT_COMPRESSION=${process.env.USE_GHOSTSCRIPT_COMPRESSION || '(not set — Ghostscript disabled by default)'}`));
+app.listen(PORT, () => console.log(`render-service listening on :${PORT} — build marker: 2026-09-01-throttle-tile-requests. USE_GHOSTSCRIPT_COMPRESSION=${process.env.USE_GHOSTSCRIPT_COMPRESSION || '(not set — Ghostscript disabled by default)'}`));
