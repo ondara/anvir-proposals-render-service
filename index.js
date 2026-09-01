@@ -218,6 +218,11 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
       page = await browser.newPage();
     }
     await page.setViewport(VIEWPORT);
+    // A descriptive User-Agent so third-party hosts this page pulls
+    // resources from (map tiles, etc.) see a real, identifiable client
+    // rather than an anonymous default "HeadlessChrome" string — some
+    // providers treat the default as a signal of bot/scraper traffic.
+    await page.setUserAgent('AnvirProposalsRenderService/1.0 (+PDF export; safari proposal tool)');
 
     // Compress every image before Chromium ever embeds it in the PDF — see
     // getCompressionSettings() above and PHOTO_SIZE_BY_PATH below for why
@@ -266,9 +271,42 @@ async function renderProposalPdf(html, onProgress = () => {}, job = null, compre
     await page.setRequestInterception(true);
     page.on('request', (request) => {
       if (request.resourceType() !== 'image') { request.continue(); return; }
+      // This per-image fetch+recompress pipeline exists ONLY for this app's
+      // own uploaded photos (always served under /uploads/ — see
+      // UPLOAD_URL_* in config/config.php and PHOTO_SIZE_BY_PATH above).
+      // Since the Itinerary Route Map feature started embedding third-party
+      // map tiles as <img>/background images, every one of THOSE was also
+      // being routed through here — a redundant second fetch of each tile
+      // (on top of Chromium's own request for it), followed by a full
+      // sharp decode + resize + re-encode, including the slow
+      // compressionLevel: 9 PNG path for any tile with an alpha channel
+      // (routine for raster map tiles). With MAX_CONCURRENT_IMAGE_JOBS
+      // capping this at 4 at a time, a route map's worth of tiles — easily
+      // dozens depending on zoom/bounding box, and potentially several
+      // maps per proposal — turned into minutes of unnecessary CPU-bound
+      // work on Render's free-tier CPU. This is the actual cause of a
+      // 5-page proposal taking 25+ minutes to export. Map tiles don't need
+      // this app's photo-compression pipeline at all (the tile provider
+      // already serves appropriately-sized, already-compressed images), so
+      // skip straight to request.continue() for anything not under
+      // /uploads/.
+      if (!request.url().includes('/uploads/')) { request.continue(); return; }
       runImageJob(async () => {
         try {
-          const res = await fetch(request.url());
+          // A hard cap on the internal fetch so one slow or unreachable
+          // image can't hang this job indefinitely — previously unbounded.
+          // An earlier "Lost contact with the PDF render service
+          // mid-render" report traced back to this same code path once
+          // large numbers of image requests (including, at the time, map
+          // tiles) started flowing through it.
+          const fetchController = new AbortController();
+          const fetchTimeout = setTimeout(() => fetchController.abort(), 20000);
+          let res;
+          try {
+            res = await fetch(request.url(), { signal: fetchController.signal });
+          } finally {
+            clearTimeout(fetchTimeout);
+          }
           if (!res.ok) { request.continue(); return; }
           const original = Buffer.from(await res.arrayBuffer());
           const meta = await sharp(original).metadata();
@@ -526,4 +564,4 @@ app.get('/render/:jobId/result', (req, res) => {
 
 app.get('/health', (req, res) => res.json({ ok: true }));
 
-app.listen(PORT, () => console.log(`render-service listening on :${PORT} — build marker: 2026-08-26-per-slide-pagination. USE_GHOSTSCRIPT_COMPRESSION=${process.env.USE_GHOSTSCRIPT_COMPRESSION || '(not set — Ghostscript disabled by default)'}`));
+app.listen(PORT, () => console.log(`render-service listening on :${PORT} — build marker: 2026-09-01-skip-tile-recompression. USE_GHOSTSCRIPT_COMPRESSION=${process.env.USE_GHOSTSCRIPT_COMPRESSION || '(not set — Ghostscript disabled by default)'}`));
